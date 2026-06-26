@@ -1,0 +1,70 @@
+package dockyard_test
+
+import dockyard.Container
+import dockyard.ContainerConfig
+import dockyard.EnvVar
+import dockyard.WaitForLog
+import dockyard.WaitStep
+import dockyard.exec
+import dockyard.hostPort
+import dockyard.logs
+import dockyard.useContainer
+import tenecs.error.Error
+import tenecs.http.Header
+import tenecs.http.Request
+import tenecs.int.lessThan
+import tenecs.json.jsonInt
+import tenecs.string.contains
+import tenecs.string.join
+import tenecs.string.trim
+import tenecs.test.GoIntegrationTest
+import tenecs.test.GoIntegrationTestKit
+
+struct Observation(
+  port: Int,
+  status: Int,
+  logs: String,
+  execStdout: String
+)
+
+_ := GoIntegrationTest("busybox:1.36.1", "dockyard starts a real container and cleans it up", (testkit: GoIntegrationTestKit): Void => {
+  // BusyBox is a tiny Linux image that already includes sh, httpd, and wget.
+  // That makes it a good lightweight fixture for exercising a real container lifecycle.
+  config := ContainerConfig(
+    "busybox:1.36.1",
+    <String>[
+      "sh",
+      "-c",
+      // Create a file to serve, start an HTTP server, wait until it responds locally,
+      // then print "ready" so Dockyard can verify the log-based wait strategy too.
+      "mkdir -p /www; echo ok >/www/index.html; httpd -f -p 8080 -h /www & server=$!; while ! wget -q -O - http://127.0.0.1:8080/ >/dev/null 2>&1; do sleep 0.1; done; echo ready; wait $server"
+    ],
+    <EnvVar>[],
+    <Int>[8080],
+    <WaitStep>[WaitForLog("ready")]
+  )
+
+  result := testkit.runtime.asyncRun.runBlocking(
+    useContainer(testkit.runtime.process, config, async (container: Container): Observation | Error => {
+      executed :? Error = await container->exec(<String>["sh", "-c", "echo exec-ok"])
+      port :? Error = await container->hostPort(8080)
+      response :? Error = await testkit.runtime.http.request(
+        Request("GET", join("http://127.0.0.1:", join(jsonInt().toJson(port), "/")), <Header>[], null)
+      )
+      containerLogs :? Error = await container->logs()
+      Observation(port, response.status, containerLogs, executed.stdout)
+    })
+  )
+
+  when result {
+    is err: Error => {
+      testkit.assert.fail<Void>(err.message)
+    }
+    is observation: Observation => {
+      testkit.assert.equal(false, lessThan(observation.port, 1))
+      testkit.assert.equal(200, observation.status)
+      testkit.assert.equal(true, contains(observation.logs, "ready"))
+      testkit.assert.equal("exec-ok", trim(observation.execStdout))
+    }
+  }
+})

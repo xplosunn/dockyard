@@ -1,0 +1,248 @@
+package dockyard
+
+import tenecs.compare.eq
+import tenecs.error.Error
+import tenecs.int.lessThan
+import tenecs.int.plus
+import tenecs.json.jsonInt
+import tenecs.list.append
+import tenecs.list.appendAll
+import tenecs.list.atIndexGet
+import tenecs.list.fold
+import tenecs.list.length
+import tenecs.process.Command
+import tenecs.process.CommandResult
+import tenecs.process.Process
+import tenecs.string.contains
+import tenecs.string.isBlank
+import tenecs.string.join
+import tenecs.string.trim
+
+struct EnvVar(
+  name: String,
+  value: String
+)
+
+struct WaitForLog(
+  message: String
+)
+
+struct WaitForRunning()
+
+typealias WaitStep = WaitForLog | WaitForRunning
+
+struct ContainerConfig(
+  image: String,
+  args: List<String>,
+  envVars: List<EnvVar>,
+  exposedPorts: List<Int>,
+  waits: List<WaitStep>
+)
+
+struct Container(
+  id: String,
+  process: Process
+)
+
+useContainer: <R>(Process, ContainerConfig, (Container) ~> Async<R>) ~> Async<R | Error> = async <R>(
+  process: Process,
+  container: ContainerConfig,
+  f: (Container) ~> Async<R>
+) => {
+  containerId :? Error = await startContainer(process, container)
+  waitResult := await runWaitAtIndex(process, containerId, container.waits, 0)
+  when waitResult {
+    is waitErr: Error => {
+      _ := await remove(Container(containerId, process))
+      waitErr
+    }
+    other _ => {
+      runningContainer := Container(containerId, process)
+      result := await f(runningContainer)
+      _: Boolean ?= await runningContainer->remove()
+      result
+    }
+  }
+}
+
+hostPort: (Container, Int) ~> Async<Int | Error> = async (container: Container, containerPort: Int): Int | Error => {
+  inspected := await container.process.run(Command("docker", <String>[
+    "inspect",
+    "--format",
+    join(
+      join("{{(index (index .NetworkSettings.Ports \"", jsonInt().toJson(containerPort)),
+      "/tcp\") 0).HostPort}}"
+    ),
+    container.id
+  ]))
+  when inspected {
+    is err: Error => {
+      Error(join("docker inspect failed: ", err.message))
+    }
+    is commandResult: CommandResult => {
+      if eq(commandResult.exitCode, 0) {
+        parsed := jsonInt().fromJson(trim(commandResult.stdout))
+        when parsed {
+          is parseErr: Error => {
+            Error(join("could not parse host port: ", parseErr.message))
+          }
+          is port: Int => {
+            port
+          }
+        }
+      } else {
+        Error(join("docker inspect failed: ", commandResultSummary(commandResult)))
+      }
+    }
+  }
+}
+
+logs: (Container) ~> Async<String | Error> = async (container: Container): String | Error => {
+  result := await container.process.run(Command("docker", <String>["logs", container.id]))
+  when result {
+    is err: Error => {
+      Error(join("docker logs failed: ", err.message))
+    }
+    is commandResult: CommandResult => {
+      if eq(commandResult.exitCode, 0) {
+        join(commandResult.stdout, commandResult.stderr)
+      } else {
+        Error(join("docker logs failed: ", commandResultSummary(commandResult)))
+      }
+    }
+  }
+}
+
+exec: (Container, List<String>) ~> Async<CommandResult | Error> = (container: Container, args: List<String>): Async<CommandResult | Error> => {
+  container.process.run(Command("docker", <String>["exec", container.id]->appendAll(args)))
+}
+
+remove: (Container) ~> Async<Boolean | Error> = async (container: Container): Boolean | Error => {
+  result := await container.process.run(Command("docker", <String>["rm", "--force", container.id]))
+  when result {
+    is err: Error => {
+      Error(join("docker rm --force failed: ", err.message))
+    }
+    is commandResult: CommandResult => {
+      if eq(commandResult.exitCode, 0) {
+        true
+      } else {
+        summary := commandResultSummary(commandResult)
+        if summary->contains("No such container") {
+          true
+        } else {
+          Error(join("docker rm --force failed: ", summary))
+        }
+      }
+    }
+  }
+}
+
+startContainer: (Process, ContainerConfig) ~> Async<String | Error> = async (process: Process, container: ContainerConfig): String | Error => {
+  result := await process.run(Command("docker", dockerRunArgs(container)))
+  when result {
+    is err: Error => {
+      Error(join("docker run failed: ", err.message))
+    }
+    is commandResult: CommandResult => {
+      if eq(commandResult.exitCode, 0) {
+        trim(commandResult.stdout)
+      } else {
+        Error(join("docker run failed: ", commandResultSummary(commandResult)))
+      }
+    }
+  }
+}
+
+runWaitAtIndex: (Process, String, List<WaitStep>, Int) ~> Async<Boolean | Error> = async (
+  process: Process,
+  containerId: String,
+  waits: List<WaitStep>,
+  index: Int
+) => {
+  if index->lessThan(waits->length()) {
+    wait :? Error = waits->atIndexGet(index)
+    _: Boolean ?= await runWait(process, containerId, wait)
+    await runWaitAtIndex(process, containerId, waits, index->plus(1))
+  } else {
+    true
+  }
+}
+
+runWait: (Process, String, WaitStep) ~> Async<Boolean | Error> = async (process: Process, containerId: String, wait: WaitStep): Boolean | Error => {
+  when wait {
+    is waitForLog: WaitForLog => {
+      await runShellCommandAndExpectSuccess(
+        process,
+        "wait for log",
+        "dockyard-wait-log",
+        "container_id=$1; needle=$2; attempt=0; while [ \"$attempt\" -lt 200 ]; do if docker logs \"$container_id\" 2>&1 | grep -F \"$needle\" >/dev/null 2>&1; then exit 0; fi; sleep 0.1; attempt=$((attempt + 1)); done; echo \"Timed out waiting for log line: $needle\" >&2; exit 1",
+        <String>[containerId, waitForLog.message]
+      )
+    }
+    is _: WaitForRunning => {
+      await runShellCommandAndExpectSuccess(
+        process,
+        "wait for running",
+        "dockyard-wait-running",
+        "container_id=$1; attempt=0; while [ \"$attempt\" -lt 200 ]; do state=$(docker inspect --format '{{.State.Running}}' \"$container_id\" 2>/dev/null || true); if [ \"$state\" = \"true\" ]; then exit 0; fi; sleep 0.1; attempt=$((attempt + 1)); done; echo \"Timed out waiting for running container state\" >&2; exit 1",
+        <String>[containerId]
+      )
+    }
+  }
+}
+
+runShellCommandAndExpectSuccess: (Process, String, String, String, List<String>) ~> Async<Boolean | Error> = async (
+  process: Process,
+  action: String,
+  commandName: String,
+  script: String,
+  args: List<String>
+) => {
+  result := await process.run(Command("sh", <String>["-c", script, commandName]->appendAll(args)))
+  when result {
+    is err: Error => {
+      Error(join(join(action, " failed: "), err.message))
+    }
+    is commandResult: CommandResult => {
+      if eq(commandResult.exitCode, 0) {
+        true
+      } else {
+        Error(join(join(action, " failed: "), commandResultSummary(commandResult)))
+      }
+    }
+  }
+}
+
+dockerRunArgs := (container: ContainerConfig): List<String> => {
+  envArgs := container.envVars->fold(<String>[], (args: List<String>, envVar: EnvVar): List<String> => {
+    args->append("--env")->append(join(join(envVar.name, "="), envVar.value))
+  })
+
+  portArgs := container.exposedPorts->fold(<String>[], (args: List<String>, containerPort: Int): List<String> => {
+    args->append("--publish")->append(join(join("127.0.0.1::", jsonInt().toJson(containerPort)), "/tcp"))
+  })
+
+  baseArgs := <String>[
+    "run",
+    "--detach",
+    "--rm",
+    "--label",
+    "dockyard.managed=true"
+  ]
+
+  baseArgs
+    ->appendAll(envArgs)
+    ->appendAll(portArgs)
+    ->append(container.image)
+    ->appendAll(container.args)
+}
+
+commandResultSummary := (result: CommandResult): String => {
+  combined := trim(join(result.stdout, result.stderr))
+  if combined->isBlank() {
+    join("exit code ", jsonInt().toJson(result.exitCode))
+  } else {
+    combined
+  }
+}
